@@ -40,6 +40,7 @@ AuthService / ChatService（src/services.py）
 | `messages:hot` | List | 最近 200 条热消息 | 裁剪控长；可从消息表重建 | 已实现 |
 | `messages:pending` | List | 尚未归档的消息 | 不裁剪，归档后移除 | 已实现 |
 | `messages:processing` | List | 归档中的在途消息 | 重启时按原顺序放回 pending | 已实现 |
+| `archive:stats` | Hash | 归档指标：入库、恢复、失败、积压和在途量 | 持续更新；易失状态 | 已实现 |
 | `online` | Set | 在线昵称集合 | 10 分钟无活动清理；易失状态 | 已实现 |
 | `activity` | Hash | 昵称最近活跃时间 | 定时清理；易失状态 | 已实现 |
 | `dedup:<nickname>:<sha256>` | String | 120 秒重复内容限制 | 120 秒；无需重建 | 已实现 |
@@ -61,7 +62,8 @@ AuthService / ChatService（src/services.py）
 3. 热窗口裁剪只影响展示；待归档队列独立保存每一条消息，因此尚未落库的消息不会因裁剪丢失。
 4. 后台归档程序用 `RPOPLPUSH` 从待归档队列尾部取出最早消息，批量执行 `INSERT IGNORE`。MySQL 幂等键唯一约束保证重复归档被丢弃。
 5. 归档成功后才从 `messages:processing` 移除；进程重启时按原顺序把在途消息放回待归档队列，再继续补写。
-6. 读首屏时先读热窗口；热窗口为空才回源 MySQL 最近 200 条并回填，回填由 Redis 锁串行化，且热窗口非空时跳过回填。
+6. 每轮归档和启动恢复都会更新 `archive:stats`，记录实际入库数、处理确认数、恢复数、失败次数、待处理量和在途量；状态写入失败不影响归档主流程。
+7. 读首屏时先读热窗口；热窗口为空才回源 MySQL 最近 200 条并回填，回填由 Redis 锁串行化，且热窗口非空时跳过回填。
 
 ## 在线状态与会话
 

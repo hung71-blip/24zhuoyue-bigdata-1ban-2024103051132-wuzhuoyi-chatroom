@@ -115,6 +115,12 @@ D:\python\python.exe -m venv .venv
 
 归档程序每 0.5 秒从 Redis 的 `messages:pending` 批量取走消息，用与 Redis 消息体相同的幂等键写入 MySQL；MySQL 唯一约束保证重复归档被忽略。进程重启时会先把 `messages:processing` 中的在途消息按原顺序放回待归档队列。
 
+查看归档状态（入库数、恢复数、失败次数和积压量）：
+
+```powershell
+.\.venv\Scripts\python.exe -m src.archiver --stats
+```
+
 只执行一轮归档并退出（用于手动补写）：
 
 ```powershell
@@ -145,13 +151,17 @@ D:\python\python.exe -m venv .venv
 .\.venv\Scripts\python.exe -m tests.acceptance_messages
 .\.venv\Scripts\python.exe -m tests.acceptance_history
 .\.venv\Scripts\python.exe -m tests.acceptance_recovery
+.\.venv\Scripts\python.exe -m tests.acceptance_archive_crash --require-stats
 .\.venv\Scripts\python.exe -m tests.acceptance_performance
 ```
 
 - `acceptance_messages` 覆盖 F3/F4/F5 与异步归档，并重跑第一阶段 3 项。
 - `acceptance_history` 覆盖 F6/F7：300 条消息、热窗口上限、连续翻页、游标稳定性和最早页提示。
 - `acceptance_recovery` 覆盖 Redis 重建对账、MySQL 故障降级、发送进程强杀和归档重启顺序。
+- `acceptance_archive_crash` 使用隔离库和隔离 Redis 前缀，覆盖“在途未提交”和“已提交未确认”两个归档中断点，并校验 `archive:stats`。
 - `acceptance_performance` 使用独立数据库和 Redis 前缀，覆盖 10 线程 × 10 轮昵称唯一与重复限流、发送 P95、发送到 MySQL 时延；结束后自动清理隔离数据。
+
+V2 修改前后对照见 [docs/iterations.md](docs/iterations.md)。
 
 测试使用真实 Redis 和 MySQL，昵称以 `test_` 开头，每次运行生成独立测试数据。测试期间脚本会自行启停 `src.archiver` 子进程。
 
@@ -182,6 +192,7 @@ D:\python\python.exe -m venv .venv
 | `messages:hot` | List | 最近 200 条热消息 |
 | `messages:pending` | List | 尚未归档的消息 |
 | `messages:processing` | List | 归档中的在途消息 |
+| `archive:stats` | Hash | 归档入库数、恢复数、失败次数和积压量 |
 | `online` | Set | 在线昵称 |
 | `activity` | Hash | 昵称最近活跃时间 |
 | `dedup:<nickname>:<sha256>` | String | 120 秒重复内容标记 |
