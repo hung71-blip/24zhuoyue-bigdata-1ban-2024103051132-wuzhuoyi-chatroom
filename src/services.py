@@ -1,4 +1,9 @@
+import hashlib
+import json
 import secrets
+import time
+import uuid
+from datetime import datetime
 
 import pymysql
 import redis
@@ -18,6 +23,43 @@ class StorageUnavailable(Exception):
     pass
 
 
+class MessageRejected(Exception):
+    pass
+
+
+class EmptyMessage(MessageRejected):
+    pass
+
+
+class MessageTooLong(MessageRejected):
+    pass
+
+
+class DuplicateMessage(MessageRejected):
+    def __init__(self, remaining_seconds):
+        super().__init__(f"重复消息，请 {remaining_seconds} 秒后再试")
+        self.remaining_seconds = remaining_seconds
+
+
+def _message_from_row(row):
+    idempotency_key, nickname, content, sent_at = row
+    if isinstance(sent_at, datetime):
+        sent_at = sent_at.isoformat(sep=" ", timespec="microseconds")
+    return {
+        "idempotency_key": idempotency_key,
+        "nickname": nickname,
+        "content": content,
+        "sent_at": str(sent_at),
+    }
+
+
+def _display_time(sent_at):
+    try:
+        return datetime.fromisoformat(str(sent_at)).strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return str(sent_at)
+
+
 class RealtimeService:
     _REFRESH_SESSION_SCRIPT = """
 local nickname = redis.call('GET', KEYS[1])
@@ -25,6 +67,30 @@ if nickname then
     redis.call('EXPIRE', KEYS[1], ARGV[1])
 end
 return nickname
+"""
+
+    _SEND_MESSAGE_SCRIPT = """
+if redis.call('EXISTS', KEYS[1]) == 1 then
+    local ttl = redis.call('TTL', KEYS[1])
+    if ttl < 0 then ttl = 0 end
+    return {0, ttl}
+end
+redis.call('SET', KEYS[1], ARGV[4], 'EX', ARGV[2])
+redis.call('LPUSH', KEYS[2], ARGV[1])
+redis.call('LTRIM', KEYS[2], 0, tonumber(ARGV[3]) - 1)
+redis.call('LPUSH', KEYS[3], ARGV[1])
+redis.call('HSET', KEYS[4], ARGV[5], ARGV[6])
+return {1, tonumber(ARGV[2])}
+"""
+
+    _RESTORE_HOT_SCRIPT = """
+if redis.call('LLEN', KEYS[1]) > 0 then
+    return -1
+end
+for i = 1, #ARGV do
+    redis.call('RPUSH', KEYS[1], ARGV[i])
+end
+return redis.call('LLEN', KEYS[1])
 """
 
     def __init__(self, storage, session_ttl_seconds):
@@ -81,6 +147,133 @@ return nickname
         except redis.RedisError as exc:
             raise StorageUnavailable("Redis 会话删除失败") from exc
 
+    def push_message(self, message, hot_window, dedup_seconds):
+        dedup_key = self.storage.key(
+            "dedup:{nickname}:{digest}".format(
+                nickname=message["nickname"],
+                digest=hashlib.sha256(message["content"].encode("utf-8")).hexdigest(),
+            )
+        )
+        try:
+            accepted, remaining = self.storage.client.eval(
+                self._SEND_MESSAGE_SCRIPT,
+                4,
+                dedup_key,
+                self.storage.key("messages:hot"),
+                self.storage.key("messages:pending"),
+                self.storage.key("activity"),
+                json.dumps(message, ensure_ascii=False),
+                dedup_seconds,
+                hot_window,
+                message["idempotency_key"],
+                message["nickname"],
+                int(time.time()),
+            )
+        except redis.RedisError as exc:
+            raise StorageUnavailable("Redis 消息写入失败") from exc
+        if not accepted:
+            raise DuplicateMessage(int(remaining))
+
+    def hot_messages(self, limit):
+        try:
+            items = self.storage.client.lrange(
+                self.storage.key("messages:hot"), 0, limit - 1
+            )
+        except redis.RedisError as exc:
+            raise StorageUnavailable("Redis 热消息读取失败") from exc
+        return [json.loads(item) for item in items]
+
+    def hot_length(self):
+        try:
+            return int(self.storage.client.llen(self.storage.key("messages:hot")))
+        except redis.RedisError as exc:
+            raise StorageUnavailable("Redis 热窗口读取失败") from exc
+
+    def restore_hot_window(self, messages):
+        if not messages:
+            return 0
+        try:
+            return int(
+                self.storage.client.eval(
+                    self._RESTORE_HOT_SCRIPT,
+                    1,
+                    self.storage.key("messages:hot"),
+                    *[json.dumps(message, ensure_ascii=False) for message in messages],
+                )
+            )
+        except redis.RedisError as exc:
+            raise StorageUnavailable("Redis 热窗口回填失败") from exc
+
+    def acquire_backfill_lock(self, ttl_seconds=10):
+        try:
+            return bool(
+                self.storage.client.set(
+                    self.storage.key("lock:backfill"), "1", nx=True, ex=ttl_seconds
+                )
+            )
+        except redis.RedisError as exc:
+            raise StorageUnavailable("Redis 回填锁获取失败") from exc
+
+    def release_backfill_lock(self):
+        try:
+            self.storage.client.delete(self.storage.key("lock:backfill"))
+        except redis.RedisError as exc:
+            raise StorageUnavailable("Redis 回填锁释放失败") from exc
+
+    def touch_online(self, nickname):
+        now = int(time.time())
+        try:
+            pipeline = self.storage.client.pipeline()
+            pipeline.sadd(self.storage.key("online"), nickname)
+            pipeline.hset(self.storage.key("activity"), nickname, now)
+            pipeline.execute()
+        except redis.RedisError as exc:
+            raise StorageUnavailable("Redis 在线状态写入失败") from exc
+
+    def remove_online(self, nickname):
+        try:
+            pipeline = self.storage.client.pipeline()
+            pipeline.srem(self.storage.key("online"), nickname)
+            pipeline.hdel(self.storage.key("activity"), nickname)
+            pipeline.execute()
+        except redis.RedisError as exc:
+            raise StorageUnavailable("Redis 在线状态删除失败") from exc
+
+    def cleanup_online(self, timeout_seconds):
+        now = int(time.time())
+        try:
+            activities = self.storage.client.hgetall(self.storage.key("activity"))
+        except redis.RedisError as exc:
+            raise StorageUnavailable("Redis 活跃时间读取失败") from exc
+        stale = []
+        for nickname, last_active in activities.items():
+            try:
+                last_active = int(last_active)
+            except (TypeError, ValueError):
+                last_active = 0
+            if now - last_active >= timeout_seconds:
+                stale.append(nickname)
+        if stale:
+            try:
+                pipeline = self.storage.client.pipeline()
+                pipeline.srem(self.storage.key("online"), *stale)
+                pipeline.hdel(self.storage.key("activity"), *stale)
+                pipeline.execute()
+            except redis.RedisError as exc:
+                raise StorageUnavailable("Redis 过期在线状态清理失败") from exc
+        return stale
+
+    def online_snapshot(self, timeout_seconds):
+        self.cleanup_online(timeout_seconds)
+        try:
+            members = sorted(
+                self.storage.client.smembers(self.storage.key("online")),
+                key=lambda value: value.lower(),
+            )
+        except redis.RedisError as exc:
+            raise StorageUnavailable("Redis 在线集合读取失败") from exc
+        return {"count": len(members), "nicknames": members}
+
 
 class PersistentService:
     def __init__(self, storage):
@@ -116,6 +309,94 @@ class PersistentService:
             if connection is not None and connection.open:
                 connection.close()
 
+    def record_audit(self, nickname, action, source_ip):
+        connection = None
+        try:
+            connection = self.storage.connect()
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "INSERT INTO audit_logs (nickname, action, source_ip) "
+                    "VALUES (%s, %s, %s)",
+                    (nickname, action, source_ip),
+                )
+            connection.commit()
+        except (pymysql.MySQLError, RuntimeError) as exc:
+            if connection is not None and connection.open:
+                connection.rollback()
+            raise StorageUnavailable("MySQL 审计写入失败") from exc
+        finally:
+            if connection is not None and connection.open:
+                connection.close()
+
+    def archive_messages(self, messages):
+        if not messages:
+            return 0
+        connection = None
+        try:
+            connection = self.storage.connect()
+            with connection.cursor() as cursor:
+                cursor.executemany(
+                    "INSERT IGNORE INTO messages "
+                    "(idempotency_key, nickname, content, sent_at) "
+                    "VALUES (%s, %s, %s, %s)",
+                    [
+                        (
+                            message["idempotency_key"],
+                            message["nickname"],
+                            message["content"],
+                            message["sent_at"],
+                        )
+                        for message in messages
+                    ],
+                )
+                inserted = cursor.rowcount
+            connection.commit()
+            return inserted
+        except (pymysql.MySQLError, RuntimeError) as exc:
+            if connection is not None and connection.open:
+                connection.rollback()
+            raise StorageUnavailable("MySQL 消息归档失败") from exc
+        finally:
+            if connection is not None and connection.open:
+                connection.close()
+
+    def latest_messages(self, limit):
+        connection = None
+        try:
+            connection = self.storage.connect()
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT idempotency_key, nickname, content, sent_at "
+                    "FROM messages ORDER BY id DESC LIMIT %s",
+                    (limit,),
+                )
+                rows = cursor.fetchall()
+            return [_message_from_row(row) for row in rows]
+        except (pymysql.MySQLError, RuntimeError) as exc:
+            raise StorageUnavailable("MySQL 历史消息读取失败") from exc
+        finally:
+            if connection is not None and connection.open:
+                connection.close()
+
+    def message_count(self, nickname=None):
+        connection = None
+        try:
+            connection = self.storage.connect()
+            with connection.cursor() as cursor:
+                if nickname is None:
+                    cursor.execute("SELECT COUNT(*) FROM messages")
+                else:
+                    cursor.execute(
+                        "SELECT COUNT(*) FROM messages WHERE nickname = %s",
+                        (nickname,),
+                    )
+                return int(cursor.fetchone()[0])
+        except (pymysql.MySQLError, RuntimeError) as exc:
+            raise StorageUnavailable("MySQL 消息计数失败") from exc
+        finally:
+            if connection is not None and connection.open:
+                connection.close()
+
 
 class AuthService:
     def __init__(self, realtime, persistent):
@@ -147,7 +428,79 @@ class AuthService:
         return self.realtime.revoke_session(token)
 
 
+class ChatService:
+    def __init__(self, realtime, persistent, config):
+        self.realtime = realtime
+        self.persistent = persistent
+        self.config = config
+
+    def read_recent(self, limit):
+        messages = self.realtime.hot_messages(limit)
+        if not messages:
+            self._backfill_hot_window()
+            messages = self.realtime.hot_messages(limit)
+        return self._decorate(list(reversed(messages)))
+
+    def _backfill_hot_window(self):
+        if not self.realtime.acquire_backfill_lock():
+            return
+        try:
+            if self.realtime.hot_length() > 0:
+                return
+            rows = self.persistent.latest_messages(self.config.MESSAGE_HOT_WINDOW)
+            if not rows:
+                return
+            self.realtime.restore_hot_window(rows)
+        finally:
+            self.realtime.release_backfill_lock()
+
+    def send(self, nickname, content):
+        if not content or not content.strip():
+            raise EmptyMessage("消息内容不能为空")
+        if len(content) > self.config.MESSAGE_MAX_LENGTH:
+            raise MessageTooLong(
+                f"单条消息不能超过 {self.config.MESSAGE_MAX_LENGTH} 字"
+            )
+        message = {
+            "idempotency_key": str(uuid.uuid4()),
+            "nickname": nickname,
+            "content": content,
+            "sent_at": datetime.now().isoformat(sep=" ", timespec="microseconds"),
+        }
+        self.realtime.push_message(
+            message,
+            self.config.MESSAGE_HOT_WINDOW,
+            self.config.DEDUP_WINDOW_SECONDS,
+        )
+        return self._decorate([message])[0]
+
+    def touch_online(self, nickname):
+        self.realtime.touch_online(nickname)
+
+    def online_snapshot(self):
+        return self.realtime.online_snapshot(self.config.ONLINE_TIMEOUT_SECONDS)
+
+    def logout(self, nickname, source_ip):
+        self.realtime.remove_online(nickname)
+        self.persistent.record_audit(nickname, "logout", source_ip)
+
+    @staticmethod
+    def _decorate(messages):
+        decorated = []
+        for message in messages:
+            item = dict(message)
+            item["display_time"] = _display_time(message["sent_at"])
+            decorated.append(item)
+        return decorated
+
+
 def build_auth_service(config):
     realtime = RealtimeService(RedisStorage(config), config.SESSION_TTL_SECONDS)
     persistent = PersistentService(MySQLStorage(config))
     return AuthService(realtime, persistent)
+
+
+def build_chat_service(config):
+    realtime = RealtimeService(RedisStorage(config), config.SESSION_TTL_SECONDS)
+    persistent = PersistentService(MySQLStorage(config))
+    return ChatService(realtime, persistent, config)

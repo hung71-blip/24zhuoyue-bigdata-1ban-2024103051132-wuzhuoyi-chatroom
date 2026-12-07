@@ -4,15 +4,78 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>聊天室 - Redis 聊天室</title>
+    <style>
+        body { font-family: "Microsoft YaHei", Arial, sans-serif; margin: 0; background: #f5f6f8; color: #222; }
+        main { max-width: 860px; margin: 24px auto; background: #fff; padding: 24px 28px; border-radius: 8px; }
+        header { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
+        .online { background: #eef6ff; border: 1px solid #cfe4fb; border-radius: 6px; padding: 10px 14px; margin: 12px 0; }
+        .messages { list-style: none; margin: 0; padding: 0; border-top: 1px solid #e5e7eb; }
+        .message { border-bottom: 1px solid #e5e7eb; padding: 10px 0; }
+        .meta { color: #666; font-size: 13px; }
+        .content { margin: 6px 0 0; white-space: pre-wrap; word-break: break-word; }
+        .error { color: #b00020; background: #fdecee; border: 1px solid #f5c2c7; padding: 10px 14px; border-radius: 6px; }
+        form.send { margin-top: 18px; display: flex; flex-direction: column; gap: 8px; }
+        textarea { min-height: 80px; padding: 10px; font: inherit; }
+        button { align-self: flex-start; padding: 8px 18px; font: inherit; cursor: pointer; }
+        .logout-form { margin: 0; }
+        .empty { color: #777; padding: 16px 0; }
+    </style>
 </head>
 <body>
     <main>
-        <h1>Redis 聊天室</h1>
-        <p>昵称登录成功：<strong>{{ nickname }}</strong></p>
-        <section>
-            <h2>聊天室占位页</h2>
-            <p>发消息、限流、在线状态和历史分页将在后续阶段实现。</p>
+        <header>
+            <div>
+                <h1>Redis 聊天室</h1>
+                <p>当前昵称：<strong>{{ nickname }}</strong></p>
+            </div>
+            <form class="logout-form" method="post" action="{{ url_for('logout') }}">
+                <button type="submit">登出</button>
+            </form>
+        </header>
+
+        <section class="online">
+            在线人数：<strong id="online-count">{{ online_count }}</strong>
+            <div>在线昵称：<span id="online-names">{{ online_nicknames | join('、') }}</span></div>
         </section>
+
+        {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+
+        <section>
+            <h2>最近消息</h2>
+            {% if messages %}
+            <ul class="messages">
+                {% for message in messages %}
+                <li class="message">
+                    <div class="meta">{{ message.nickname }} · {{ message.display_time }}</div>
+                    <p class="content">{{ message.content }}</p>
+                </li>
+                {% endfor %}
+            </ul>
+            {% else %}
+            <p class="empty">暂无消息，发送第一条吧。</p>
+            {% endif %}
+        </section>
+
+        <form class="send" method="post" action="{{ url_for('send_message') }}">
+            <label for="content">发送消息（最多 {{ max_length }} 字，120 秒内不能重复相同内容）</label>
+            <textarea id="content" name="content" maxlength="{{ max_length }}" required></textarea>
+            <button type="submit">发送</button>
+        </form>
     </main>
+    <script>
+        async function heartbeat() {
+            try {
+                const response = await fetch("{{ url_for('heartbeat') }}", { method: "POST" });
+                if (!response.ok) return;
+                const data = await response.json();
+                document.getElementById("online-count").textContent = data.online_count;
+                document.getElementById("online-names").textContent = data.online_nicknames.join("、");
+            } catch (error) {
+                console.warn("心跳失败", error);
+            }
+        }
+        heartbeat();
+        setInterval(heartbeat, 60000);
+    </script>
 </body>
 </html>

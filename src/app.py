@@ -1,18 +1,49 @@
-from flask import Flask, redirect, render_template, request, url_for
+from flask import Flask, jsonify, redirect, render_template, request, url_for
 
 from .config import Config
 from .services import (
+    DuplicateMessage,
+    EmptyMessage,
     InvalidNickname,
+    MessageTooLong,
     NicknameTaken,
     StorageUnavailable,
     build_auth_service,
+    build_chat_service,
 )
 
 
 def create_app():
     app = Flask(__name__)
     auth_service = build_auth_service(Config)
+    chat_service = build_chat_service(Config)
     app.extensions["auth_service"] = auth_service
+    app.extensions["chat_service"] = chat_service
+
+    def session_token():
+        return request.cookies.get(Config.SESSION_COOKIE_NAME)
+
+    def current_nickname():
+        return auth_service.current_nickname(session_token())
+
+    def chatroom_context(nickname, error=None):
+        chat_service.touch_online(nickname)
+        messages = chat_service.read_recent(Config.MESSAGE_PAGE_SIZE)
+        online = chat_service.online_snapshot()
+        return {
+            "nickname": nickname,
+            "messages": messages,
+            "error": error,
+            "online_count": online["count"],
+            "online_nicknames": online["nicknames"],
+            "max_length": Config.MESSAGE_MAX_LENGTH,
+        }
+
+    def render_chatroom(nickname, error=None, status=200):
+        return render_template("chatroom.html", **chatroom_context(nickname, error)), status
+
+    def unavailable_login(message="服务暂时不可用，请稍后重试。"):
+        return render_template("login.html", error=message, nickname=""), 503
 
     @app.get("/")
     def index():
@@ -22,13 +53,9 @@ def create_app():
     def login():
         if request.method == "GET":
             try:
-                nickname = auth_service.current_nickname(
-                    request.cookies.get(Config.SESSION_COOKIE_NAME)
-                )
+                nickname = current_nickname()
             except StorageUnavailable:
-                return render_template(
-                    "login.html", error="服务暂时不可用，请稍后重试。", nickname=""
-                ), 503
+                return unavailable_login()
             if nickname:
                 return redirect(url_for("chatroom"))
             return render_template("login.html", error=None, nickname="")
@@ -68,16 +95,101 @@ def create_app():
     @app.get("/chatroom")
     def chatroom():
         try:
-            nickname = auth_service.current_nickname(
-                request.cookies.get(Config.SESSION_COOKIE_NAME)
-            )
+            nickname = current_nickname()
         except StorageUnavailable:
-            return render_template(
-                "login.html", error="服务暂时不可用，请稍后重试。", nickname=""
-            ), 503
+            return unavailable_login()
         if not nickname:
             return redirect(url_for("login"))
-        return render_template("chatroom.html", nickname=nickname)
+        try:
+            return render_chatroom(nickname)
+        except StorageUnavailable:
+            return unavailable_login()
+
+    @app.post("/messages")
+    def send_message():
+        try:
+            nickname = current_nickname()
+        except StorageUnavailable:
+            return unavailable_login()
+        if not nickname:
+            return redirect(url_for("login"))
+
+        content = request.form.get("content", "")
+        try:
+            chat_service.send(nickname, content)
+        except EmptyMessage:
+            try:
+                return render_chatroom(nickname, "消息内容不能为空。", 400)
+            except StorageUnavailable:
+                return unavailable_login()
+        except MessageTooLong:
+            try:
+                return render_chatroom(
+                    nickname,
+                    f"单条消息不能超过 {Config.MESSAGE_MAX_LENGTH} 字。",
+                    400,
+                )
+            except StorageUnavailable:
+                return unavailable_login()
+        except DuplicateMessage as exc:
+            try:
+                return render_chatroom(
+                    nickname,
+                    f"重复内容已被拒绝，请 {exc.remaining_seconds} 秒后再试。",
+                    429,
+                )
+            except StorageUnavailable:
+                return unavailable_login()
+        except StorageUnavailable:
+            try:
+                return render_chatroom(nickname, "服务暂时不可用，请稍后重试。", 503)
+            except StorageUnavailable:
+                return unavailable_login()
+
+        return redirect(url_for("chatroom"), code=303)
+
+    @app.post("/heartbeat")
+    def heartbeat():
+        try:
+            nickname = current_nickname()
+        except StorageUnavailable:
+            return jsonify({"error": "storage_unavailable"}), 503
+        if not nickname:
+            return jsonify({"error": "unauthorized"}), 401
+        try:
+            chat_service.touch_online(nickname)
+            online = chat_service.online_snapshot()
+        except StorageUnavailable:
+            return jsonify({"error": "storage_unavailable"}), 503
+        return jsonify(
+            {
+                "nickname": nickname,
+                "online_count": online["count"],
+                "online_nicknames": online["nicknames"],
+            }
+        )
+
+    @app.post("/logout")
+    def logout():
+        try:
+            nickname = current_nickname()
+        except StorageUnavailable:
+            return unavailable_login()
+        if not nickname:
+            return redirect(url_for("login"))
+
+        audit_failed = False
+        try:
+            chat_service.logout(nickname, request.remote_addr or "unknown")
+        except StorageUnavailable:
+            audit_failed = True
+        auth_service.revoke_session(session_token())
+
+        response = redirect(url_for("login"), code=303)
+        response.delete_cookie(Config.SESSION_COOKIE_NAME)
+        if audit_failed:
+            return response, 503
+        return response
 
     return app
 

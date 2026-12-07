@@ -1,6 +1,6 @@
 # 用 Redis 开发一个聊天室网站
 
-课程实训项目一。当前阶段完成 Git 配置、MySQL/Redis 初始化、昵称登录、Cookie 会话和三项登录验收；发消息、限流、历史分页与 GitHub 推送留到后续阶段。
+课程实训项目一。当前完成昵称登录与会话（F1/F2）、最近消息首屏（F3）、发送与 120 秒重复限制（F4）、在线状态与心跳（F5），以及 Redis 热消息异步归档到 MySQL。历史分页、完整故障恢复验收与 GitHub 推送留到后续阶段。
 
 ## 技术栈
 
@@ -38,22 +38,72 @@ D:\python\python.exe -m venv .venv
 
 ## 启动
 
+需要两个终端：Web 服务和后台归档程序。
+
+终端一，启动 Web 服务：
+
 ```powershell
 .\.venv\Scripts\python.exe -m src.app
 ```
 
 访问 `http://127.0.0.1:5000/login`。
 
+终端二，启动归档程序：
+
+```powershell
+.\.venv\Scripts\python.exe -m src.archiver
+```
+
+归档程序每 0.5 秒从 Redis 的 `messages:pending` 批量取走消息，用与 Redis 消息体相同的幂等键写入 MySQL；MySQL 唯一约束保证重复归档被忽略。进程重启时会先把 `messages:processing` 中的在途消息按原顺序放回待归档队列。
+
+只执行一轮归档并退出（用于手动补写）：
+
+```powershell
+.\.venv\Scripts\python.exe -m src.archiver --once
+```
+
+## 关键配置
+
+配置从本地 `.env` 读取，占位值见 `.env.example`。
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `MESSAGE_HOT_WINDOW` | 200 | Redis 热消息窗口上限 |
+| `MESSAGE_PAGE_SIZE` | 20 | 首屏消息条数 |
+| `MESSAGE_MAX_LENGTH` | 500 | 单条消息最大字符数 |
+| `DEDUP_WINDOW_SECONDS` | 120 | 相同昵称重复内容限制秒数 |
+| `ONLINE_TIMEOUT_SECONDS` | 600 | 在线状态超时秒数 |
+| `SESSION_TTL_SECONDS` | 1800 | 会话无操作过期秒数 |
+| `ARCHIVE_BATCH_SIZE` | 100 | 单批归档条数 |
+| `ARCHIVE_INTERVAL_SECONDS` | 0.5 | 归档轮询间隔 |
+
 ## 本轮验收
+
+完整功能与归档验收（脚本内部会重跑第一阶段 3 项）：
+
+```powershell
+.\.venv\Scripts\python.exe -m tests.acceptance_messages
+```
+
+第一阶段登录验收单独运行：
 
 ```powershell
 .\.venv\Scripts\python.exe -m tests.acceptance_login
 ```
 
-脚本使用真实 MySQL 和 Redis，依次验证：
+测试使用真实 Redis 和 MySQL，昵称以 `test_` 开头，每次运行生成独立测试数据。测试期间脚本会自行启停 `src.archiver` 子进程。
 
-1. 正常昵称进入聊天室，Cookie 会话 TTL 不超过 1800 秒；
-2. 同一昵称 10 线程并发登录，仅 1 次返回 303，其余 9 次返回 409，账号表该昵称仅 1 行；
-3. 删除 Redis 会话令牌后，访问 `/chatroom` 返回 302 并跳转 `/login`。
+## Redis key 约定
 
-测试昵称以 `test_normal_` 和 `test_race_` 开头，每次运行生成独立测试数据，便于核对和截图。
+统一前缀 `redis_chatroom:`。
+
+| key | 类型 | 用途 |
+|---|---|---|
+| `nicknames` | Set | 昵称原子占位 |
+| `session:<token>` | String | 会话令牌，1800 秒滑动过期 |
+| `messages:hot` | List | 最近 200 条热消息 |
+| `messages:pending` | List | 尚未归档的消息 |
+| `messages:processing` | List | 归档中的在途消息 |
+| `online` | Set | 在线昵称 |
+| `activity` | Hash | 昵称最近活跃时间 |
+| `dedup:<nickname>:<sha256>` | String | 120 秒重复内容标记 |

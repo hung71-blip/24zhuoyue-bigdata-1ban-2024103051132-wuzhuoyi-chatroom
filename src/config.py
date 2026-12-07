@@ -23,6 +23,14 @@ class Config:
     SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", "1800"))
     SESSION_COOKIE_SECURE = os.getenv("SESSION_COOKIE_SECURE", "false").lower() == "true"
 
+    MESSAGE_HOT_WINDOW = int(os.getenv("MESSAGE_HOT_WINDOW", "200"))
+    MESSAGE_PAGE_SIZE = int(os.getenv("MESSAGE_PAGE_SIZE", "20"))
+    MESSAGE_MAX_LENGTH = int(os.getenv("MESSAGE_MAX_LENGTH", "500"))
+    DEDUP_WINDOW_SECONDS = int(os.getenv("DEDUP_WINDOW_SECONDS", "120"))
+    ONLINE_TIMEOUT_SECONDS = int(os.getenv("ONLINE_TIMEOUT_SECONDS", "600"))
+    ARCHIVE_BATCH_SIZE = int(os.getenv("ARCHIVE_BATCH_SIZE", "100"))
+    ARCHIVE_INTERVAL_SECONDS = float(os.getenv("ARCHIVE_INTERVAL_SECONDS", "0.5"))
+
     @classmethod
     def mysql_settings(cls, include_database=True):
         if not cls.MYSQL_USER or cls.MYSQL_PASSWORD is None:
