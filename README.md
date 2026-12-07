@@ -200,3 +200,5 @@ V1/V2/V3 差异和验收证据见 [docs/iterations.md](docs/iterations.md)。
 | `online` | Set | 在线昵称 |
 | `activity` | Hash | 昵称最近活跃时间 |
 | `dedup:<nickname>:<sha256>` | String | 120 秒重复内容标记 |
+
+协作优化：补充运行说明与截图证据归档要求。（严浩鹏 2024103051135）
