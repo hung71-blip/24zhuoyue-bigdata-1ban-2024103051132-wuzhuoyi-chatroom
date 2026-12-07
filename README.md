@@ -1,6 +1,65 @@
 # 用 Redis 开发一个聊天室网站
 
-课程实训项目一。当前完成昵称登录与会话（F1/F2）、最近消息首屏（F3）、发送与 120 秒重复限制（F4）、在线状态与心跳（F5）、历史分页（F6）、热窗口容量（F7）、Redis 热消息异步归档、Redis 重建与对账、MySQL 故障降级，以及并发与 P95 性能验收。GitHub 推送和最终打包留到下一阶段。
+课程实训项目一，最终交付版。已完成昵称登录与会话（F1/F2）、最近消息首屏（F3）、发送与 120 秒重复限制（F4）、在线状态与心跳（F5）、历史分页（F6）、热窗口容量（F7）、Redis 热消息异步归档、Redis 重建与对账、MySQL 故障降级，以及并发与 P95 性能验收。
+
+## 项目简介
+
+本项目用 Flask、Redis 和 MySQL 实现一个支持昵称登录的聊天室网站。Redis 承担高频读写和易失状态，包括昵称占位、会话、热消息窗口、待归档队列、在线成员和 120 秒去重标记；MySQL 承担权威持久化，包括账号、消息归档和登录/登出审计。消息先原子写入 Redis，再由独立归档程序批量写入 MySQL，读写路径分离。
+
+## 系统架构
+
+```text
+浏览器
+  ↓ Cookie 会话
+Flask 视图层（src/app.py）
+  ↓ 只调用服务层
+AuthService / ChatService（src/services.py）
+  ├─ RealtimeService → RedisStorage → Redis
+  │    昵称、会话、热消息、待归档、在线、去重
+  └─ PersistentService → MySQLStorage → MySQL
+       账号、消息归档、审计、历史分页
+
+后台归档程序（src/archiver.py）
+  Redis messages:pending → MySQL messages（同一幂等键）
+```
+
+详细数据流、故障分支和恢复边界见 [docs/architecture.md](docs/architecture.md)。
+
+## 两库分工
+
+| 能力 | Redis | MySQL |
+|---|---|---|
+| 昵称唯一性 | `SADD` 原子占位，快速拒绝重复 | `accounts.nickname` 唯一约束最终裁决 |
+| 登录会话 | `session:<token>`，1800 秒滑动过期 | 不保存会话 |
+| 消息写入 | 热窗口 `messages:hot` + 待归档 `messages:pending` | 后台归档落库，幂等键唯一 |
+| 消息读取 | 首屏最近 20 条优先读热窗口 | 热窗口为空时回源最近 200 条；历史分页直接查 MySQL |
+| 在线状态 | `online` + `activity`，600 秒超时清理 | 不保存在线状态 |
+| 审计 | 不保存 | `audit_logs` 保存登录和登出 |
+| 故障恢复 | 昵称集合和热窗口可从 MySQL 重建 | 权威数据，不依赖 Redis |
+
+## Trae 使用
+
+1. 在 Trae 中打开本项目目录，终端默认进入项目根目录。
+2. 使用项目虚拟环境解释器 `.venv\Scripts\python.exe`，依赖清单见 `requirements.txt`。
+3. Git 通过 Trae 设置 `git.path` 指向 `D:\Git\cmd\git.exe`，并在终端 `PATH` 中加入 `D:\Git\cmd`；新开终端后可用 `git --version` 验证。
+4. 在 Trae 终端按“安装 → 配置凭据 → 初始化双库 → 启动 Web → 启动归档 → 运行验收”的顺序执行下文命令。
+5. 所有验收输出保存在 [docs/acceptance.md](docs/acceptance.md)，可直接对照截图。
+
+## 验收对照
+
+| 功能/指标 | 实现位置 | 验收证据 | 结果 |
+|---|---|---|---|
+| 昵称登录、会话 30 分钟 | `src/services.py` 的 `AuthService` | `tests/acceptance_login.py` | 3/3 通过 |
+| 最近 20 条首屏 | `ChatService.read_recent` | `tests/acceptance_messages.py` | 通过 |
+| 500 字边界、120 秒重复限流 | `ChatService.send` + Redis Lua | `tests/acceptance_messages.py` | 通过 |
+| 在线、心跳、登出、10 分钟超时 | `ChatService` 在线方法 | `tests/acceptance_messages.py` | 通过 |
+| 历史分页与游标稳定性 | `ChatService.read_history` | `tests/acceptance_history.py` | 40 页无重无漏 |
+| 热窗口 200 条与归档完整性 | `src/archiver.py` | `tests/acceptance_history.py` | 300/300 对账 |
+| Redis 重建与对账 | `src/rebuild_redis.py` | `tests/acceptance_recovery.py` | 两项差异均为 0 |
+| MySQL 故障降级与恢复 | `src/app.py` 错误处理 | `tests/acceptance_recovery.py` | 通过 |
+| 10×10 并发、P95、落库时延 | 服务层与归档程序 | `tests/acceptance_performance.py` | 全部达标 |
+
+完整实测数据和截图位置见 [docs/acceptance.md](docs/acceptance.md)，纸质报告与答辩提纲见 [docs/report-and-defense.md](docs/report-and-defense.md)。
 
 ## 技术栈
 
