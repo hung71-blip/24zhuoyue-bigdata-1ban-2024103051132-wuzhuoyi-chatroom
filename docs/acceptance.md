@@ -143,3 +143,140 @@ ACCEPTANCE RESULT: F3/F4/F5 + 归档全部通过
 ## 问题与修复记录
 
 首次运行第二阶段验收时，归档程序恢复在途消息使用了 `RPOPLPUSH processing pending`，会把中断消息放到待归档队列头部，导致恢复后归档顺序与发送顺序不一致，热窗口回填首屏校验失败。已改为使用 Lua 脚本原子执行 `LPOP processing` 加 `RPUSH pending`，按原顺序把在途消息放回队尾；重新执行后归档顺序、完整性和回填全部通过。
+
+# 第三阶段验收记录：历史分页、故障恢复与性能
+
+- 验收日期：2026-12-07
+- 环境：Windows、Python 3.13.1、Flask 2.3.3、MySQL 8.0.44、Redis 5.0.14.1
+- 数据库：主库 `redis_chatroom`；性能验收使用隔离库 `redis_chatroom_perf_<run_id>` 和隔离 Redis 前缀
+- 验收方式：真实 MySQL、真实 Redis、真实 `src.archiver` 子进程；性能测试通过 Flask test client 发送 HTTP 请求
+
+## F6/F7 历史分页与容量
+
+执行命令：
+
+```powershell
+.\.venv\Scripts\python.exe -m tests.acceptance_history
+```
+
+真实输出：
+
+```text
+[PASS] F7 热窗口：发送 300 条后长度=200，最早 HIST-e40fdaa5-000 已移出热窗口，最新消息仍在
+[PASS] F7 对账：本批发送 300 条，MySQL 入库 300 条，差异 0
+[PASS] F6 连续 3 页：60 条无重复、无缺失，翻页期间写入 5 条新消息后仍与基线完全一致
+[PASS] F6 最早页：共 40 页/793 条，无重无漏，末页提示“已到最早一页”；历史页可查到 HIST-e40fdaa5-000
+ACCEPTANCE RESULT: F6/F7 历史分页与容量全部通过
+```
+
+| 验收项 | 真实结果 | 状态 |
+|---|---|---|
+| 每页 20 条 | 历史第一页解析出 20 个 `data-message-id`，与 MySQL 前 20 个主键完全一致 | 通过 |
+| 连续翻 3 页 | 60 条主键无重复、无缺失，严格按 `id DESC` 排列 | 通过 |
+| 翻页期间新增消息 | 第一页后写入 5 条新消息并完成归档，第二、三页仍与基线 60 条完全一致 | 通过 |
+| 最早页提示 | 共翻 40 页、793 条，末页显示“已到最早一页”，无“下一页”链接 | 通过 |
+| 热窗口上限 | 发送 300 条后 `LLEN messages:hot` 精确为 200 | 通过 |
+| 早期消息仍可查 | 已移出热窗口的 `HIST-...-000` 能通过历史页面查到 | 通过 |
+| 发送与入库对账 | 本批发送 300 条，MySQL 入库 300 条，差异 0 | 通过 |
+
+## Redis 重建、MySQL 降级与进程强杀
+
+执行命令：
+
+```powershell
+.\.venv\Scripts\python.exe -m tests.acceptance_recovery
+```
+
+真实输出：
+
+```text
+prefix=redis_chatroom:rebuild_6bbdae3b:
+nickname_pattern=test\_rebuild\_6bbdae3b\_%
+rebuilt_nicknames=3
+rebuilt_hot_messages=200
+nickname_diff=0
+hot_diff=0
+REBUILD RESULT: PASSED (nickname_diff=0, hot_diff=0)
+[PASS] Redis 重建：独立前缀 redis_chatroom:rebuild_6bbdae3b:，昵称差异=0，最近 200 条消息差异=0
+[PASS] MySQL 降级：最近消息/发送/心跳可用；历史 503 有提示；新登录受限且昵称占位已回滚
+[PASS] MySQL 恢复：归档程序补写故障期间消息，对账差异 0
+[PASS] 进程强杀条件：发送写入 Redis 后子进程立即 os._exit(9)，幂等键=589aebd5-d9b6-44d2-96dd-6f718b08d29d，MySQL 尚无记录
+[PASS] 进程强杀恢复：停机 2 秒实测丢失 0 条，从强杀到 MySQL 可查时间窗=2.47s
+[PASS] 归档重启顺序：20 条消息入库顺序与发送顺序一致，历史首页按 ID 降序稳定展示
+ACCEPTANCE RESULT: 重建、降级、强杀与恢复顺序全部通过
+```
+
+| 验收项 | 模拟/测量方式 | 真实结果 | 状态 |
+|---|---|---|---|
+| Redis 重建昵称集合 | 独立前缀 `redis_chatroom:rebuild_<id>:`，3 个测试账号、250 条测试消息，清空该前缀后运行 `src.rebuild_redis` | 重建 3 个昵称，`nickname_diff=0` | 通过 |
+| Redis 重建热窗口 | 从同一批 MySQL 测试消息取最近 200 条 | 重建 200 条，`hot_diff=0` | 通过 |
+| MySQL 故障降级 | 使用 `MYSQL_PORT=3307` 的独立配置对象，实际连接失败 | 最近消息、发送、心跳可用；历史 503 并提示；新登录 503 且昵称回滚 | 通过 |
+| MySQL 恢复补写 | 故障期间发送 1 条消息，恢复后启动归档程序 | 消息补写成功，对账差异 0 | 通过 |
+| 发送后进程强杀 | 子进程调用服务层发送成功并立即 `os._exit(9)`，停机 2 秒后启动归档 | MySQL 初始 0 条，恢复后 1 条，丢失 0 条，时间窗 2.47 秒 | 通过 |
+| 归档重启顺序 | 停止归档后发送 20 条，移 1 条到 processing，再重启 | MySQL `id` 顺序与发送顺序一致，历史首页按 ID 降序稳定 | 通过 |
+
+重建边界：昵称集合和最近 200 条热消息可从 MySQL 重建；会话令牌需要重新登录；在线集合、活跃时间和 120 秒去重标记属于易失状态，需要重新积累。
+
+## 并发与性能
+
+执行命令：
+
+```powershell
+.\.venv\Scripts\python.exe -m tests.acceptance_performance
+```
+
+测量方式：
+
+- 使用隔离数据库 `redis_chatroom_perf_<run_id>` 和 Redis 前缀，避免影响主库；结束后自动删除隔离库和前缀键。
+- 昵称并发：10 轮，每轮 10 个线程同时登录同一个新昵称，共 100 次登录请求。
+- 限流并发：10 轮，每轮 10 个线程同时发送同一昵称的相同内容，共 100 次发送请求。
+- 发送 P95：每轮 200 个 HTTP POST 样本，记录客户端墙钟耗时；小数据量在库内 10 条时测量，大数据量在库内累计 1110 条时测量。
+- 发送到 MySQL 时延：30 个样本，每个样本从请求开始轮询到 MySQL 可查，轮询间隔 20ms。
+
+真实输出：
+
+```text
+[PASS] 10 线程 × 10 轮昵称唯一：10 轮均仅 1 次成功，每轮账号表 1 行，成功计数=[1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+[PASS] 10 线程 × 10 轮重复限流：每轮 1 次 303、9 次 429，每轮 MySQL 仅 1 条，成功计数=[1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+[PASS] 小数据量发送 P95：样本=200，库内消息=10 条，P95=0.72ms（目标 ≤100ms）
+[PASS] 大数据量发送 P95：样本=200，库内消息=1110 条，P95=0.68ms（目标 ≤100ms）
+[PASS] 发送到 MySQL 时延：样本=30，P95=567.60ms，最大=568.48ms（目标 ≤3000ms）
+[PASS] 性能对账：本批入库=1340 条，待归档=0，热窗口=200 条
+ACCEPTANCE RESULT: 并发与性能验收全部通过
+```
+
+| 指标 | 样本量 | 实际结果 | 目标 | 状态 |
+|---|---|---|---|---|
+| 昵称并发唯一 | 10 轮 × 10 = 100 次 | 每轮仅 1 次成功，账号表每轮 1 行 | 仅 1 次成功 | 通过 |
+| 重复消息限流 | 10 轮 × 10 = 100 次 | 每轮 1 次 303、9 次 429，MySQL 每轮 1 条 | 仅 1 次成功 | 通过 |
+| 发送 P95（小数据量） | 200 | 0.72ms | ≤100ms | 通过 |
+| 发送 P95（大数据量） | 200 | 0.68ms | ≤100ms | 通过 |
+| 发送到 MySQL 时延 | 30 | P95 567.60ms，最大 568.48ms | ≤3000ms | 通过 |
+
+## 前两阶段回归
+
+真实输出：
+
+```text
+[PASS] 正常昵称登录：HTTP 200，nickname=test_normal_1dd1fd72，session_ttl=1800s，chatroom=已显示昵称
+[PASS] 同一昵称 10 路并发：success=1，duplicate=9，mysql_account_rows=1，nickname=test_race_9837bb69，statuses=[303, 409, 409, 409, 409, 409, 409, 409, 409, 409]
+[PASS] 删除会话令牌：deleted_keys=1，GET /chatroom=302，Location=/login
+ACCEPTANCE RESULT: 3/3 PASSED
+...（第二阶段 F3/F4/F5 与归档输出省略）
+ACCEPTANCE RESULT: F3/F4/F5 + 归档全部通过
+[PASS] 第一阶段回归：登录、并发唯一、会话删除 3/3 仍然通过
+```
+
+## 适合截入实训报告的位置
+
+1. **F6 历史分页**：截取 `/history` 第一页、连续三页的 `data-message-id` 或页面，以及末页“已到最早一页”提示。
+2. **F7 容量与对账**：截取 `tests.acceptance_history` 四条 `[PASS]` 和 `ACCEPTANCE RESULT: F6/F7 历史分页与容量全部通过`。
+3. **Redis 重建对账**：截取 `nickname_diff=0`、`hot_diff=0` 与 `REBUILD RESULT: PASSED`。
+4. **MySQL 降级**：截取 `/history` 的 503 故障提示页面，以及终端中“最近消息/发送/心跳可用”的 `[PASS]`。
+5. **进程强杀与恢复**：截取强杀条件、丢失 0 条、时间窗 2.47 秒的 `[PASS]` 输出。
+6. **性能数据**：截取 10×10 并发、两项 P95、发送到 MySQL 时延和性能对账的终端输出。
+7. **Git 过程证据**：截取本轮三个提交 `cb5c9db`、`69f3f93`、`0079896` 及最终文档提交。
+
+## 本轮失败与修复记录
+
+本轮首次执行各验收脚本均通过，无新增功能性失败。上一阶段发现的归档恢复顺序问题已在本轮“归档重启顺序”验收中复查：停止归档、写入 20 条、模拟 1 条在途消息后重启，MySQL 入库顺序与发送顺序一致，历史首页按主键降序稳定展示。
