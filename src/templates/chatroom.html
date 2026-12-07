@@ -9,6 +9,8 @@
         main { max-width: 860px; margin: 24px auto; background: #fff; padding: 24px 28px; border-radius: 8px; }
         header { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
         .online { background: #eef6ff; border: 1px solid #cfe4fb; border-radius: 6px; padding: 10px 14px; margin: 12px 0; }
+        .stream-status { margin-left: 12px; font-size: 13px; color: #2e7d32; }
+        .stream-status.offline { color: #b26a00; }
         .messages { list-style: none; margin: 0; padding: 0; border-top: 1px solid #e5e7eb; }
         .message { border-bottom: 1px solid #e5e7eb; padding: 10px 0; }
         .meta { color: #666; font-size: 13px; }
@@ -36,6 +38,7 @@
 
         <section class="online">
             在线人数：<strong id="online-count">{{ online_count }}</strong>
+            <span id="stream-status" class="stream-status">实时连接中…</span>
             <div>在线昵称：<span id="online-names">{{ online_nicknames | join('、') }}</span></div>
         </section>
 
@@ -43,18 +46,15 @@
 
         <section>
             <h2>最近消息</h2>
-            {% if messages %}
-            <ul class="messages">
+            {% if not messages %}<p class="empty">暂无消息，发送第一条吧。</p>{% endif %}
+            <ul class="messages" id="message-list">
                 {% for message in messages %}
-                <li class="message">
+                <li class="message" data-key="{{ message.idempotency_key }}">
                     <div class="meta">{{ message.nickname }} · {{ message.display_time }}</div>
                     <p class="content">{{ message.content }}</p>
                 </li>
                 {% endfor %}
             </ul>
-            {% else %}
-            <p class="empty">暂无消息，发送第一条吧。</p>
-            {% endif %}
         </section>
 
         <form class="send" method="post" action="{{ url_for('send_message') }}">
@@ -77,6 +77,90 @@
         }
         heartbeat();
         setInterval(heartbeat, 60000);
+
+        const messageList = document.getElementById("message-list");
+        const streamStatus = document.getElementById("stream-status");
+        const seenKeys = new Set(
+            Array.from(document.querySelectorAll(".message[data-key]")).map(
+                (element) => element.dataset.key
+            )
+        );
+        let lastKey =
+            document.querySelectorAll(".message[data-key]").length > 0
+                ? document.querySelector(".message[data-key]:last-child").dataset.key
+                : "";
+
+        function setStreamStatus(text, offline) {
+            streamStatus.textContent = text;
+            streamStatus.classList.toggle("offline", Boolean(offline));
+        }
+
+        function appendMessage(message) {
+            if (!message || seenKeys.has(message.idempotency_key)) return;
+            seenKeys.add(message.idempotency_key);
+
+            const empty = document.querySelector(".empty");
+            if (empty) empty.remove();
+
+            const item = document.createElement("li");
+            item.className = "message";
+            item.dataset.key = message.idempotency_key;
+
+            const meta = document.createElement("div");
+            meta.className = "meta";
+            meta.textContent = `${message.nickname} · ${message.display_time}`;
+
+            const content = document.createElement("p");
+            content.className = "content";
+            content.textContent = message.content;
+
+            item.appendChild(meta);
+            item.appendChild(content);
+            messageList.appendChild(item);
+            lastKey = message.idempotency_key;
+
+            const nearBottom =
+                window.innerHeight + window.scrollY >=
+                document.documentElement.scrollHeight - 160;
+            if (nearBottom) {
+                item.scrollIntoView({ block: "end" });
+            }
+        }
+
+        let stream = null;
+        function connectStream() {
+            setStreamStatus("实时连接中…", false);
+            const streamUrl =
+                "{{ url_for('stream') }}?last_event_id=" +
+                encodeURIComponent(lastKey);
+            stream = new EventSource(streamUrl);
+            stream.onopen = () => setStreamStatus("实时连接已建立", false);
+            stream.onmessage = (event) => {
+                try {
+                    appendMessage(JSON.parse(event.data));
+                } catch (error) {
+                    console.warn("消息解析失败", error);
+                }
+            };
+            stream.onerror = () => setStreamStatus("连接中断，正在重连…", true);
+            stream.addEventListener("error", (event) => {
+                if (event.data === "storage_unavailable") {
+                    setStreamStatus("实时服务暂时不可用，正在重试…", true);
+                }
+            });
+        }
+
+        window.chatRealtime = {
+            close() {
+                if (stream) stream.close();
+                setStreamStatus("连接已断开，等待重连…", true);
+            },
+            reconnect() {
+                if (stream) stream.close();
+                connectStream();
+            },
+        };
+        connectStream();
     </script>
 </body>
 </html>

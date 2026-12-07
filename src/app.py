@@ -1,6 +1,17 @@
+import json
 import os
+import time
 
-from flask import Flask, jsonify, redirect, render_template, request, url_for
+from flask import (
+    Flask,
+    Response,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    stream_with_context,
+    url_for,
+)
 
 from .config import Config
 from .services import (
@@ -107,6 +118,50 @@ def create_app(app_config=Config):
             return render_chatroom(nickname)
         except StorageUnavailable:
             return unavailable_login()
+
+    @app.get("/stream")
+    def stream():
+        try:
+            nickname = current_nickname()
+        except StorageUnavailable:
+            return Response("storage_unavailable", status=503)
+        if not nickname:
+            return Response("unauthorized", status=401)
+
+        after_key = request.headers.get("Last-Event-ID") or request.args.get(
+            "last_event_id", ""
+        )
+
+        def generate():
+            current_key = after_key
+            yield "retry: 1000\n: connected\n\n"
+            while True:
+                try:
+                    messages = chat_service.read_since(current_key)
+                    for message in messages:
+                        payload = {
+                            "idempotency_key": message["idempotency_key"],
+                            "nickname": message["nickname"],
+                            "content": message["content"],
+                            "sent_at": message["sent_at"],
+                            "display_time": message["display_time"],
+                        }
+                        yield (
+                            f"id: {message['idempotency_key']}\n"
+                            f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                        )
+                        current_key = message["idempotency_key"]
+                except StorageUnavailable:
+                    yield "event: error\ndata: storage_unavailable\n\n"
+                yield ": keepalive\n\n"
+                time.sleep(0.5)
+
+        response = Response(
+            stream_with_context(generate()), mimetype="text/event-stream"
+        )
+        response.headers["Cache-Control"] = "no-cache"
+        response.headers["X-Accel-Buffering"] = "no"
+        return response
 
     @app.get("/history")
     def history():

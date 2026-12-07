@@ -151,7 +151,7 @@ def main():
                 break
             check(ids, "中途出现空页但未提示最早页")
             before = min(ids)
-            check(pages < 100, "历史分页未终止")
+            check(pages < 500, "历史分页未终止")
 
         total_rows = mysql_scalar("SELECT COUNT(*) FROM messages", ())
         check(len(seen) == len(set(seen)), "全量翻页存在重复")

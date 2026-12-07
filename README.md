@@ -4,7 +4,7 @@
 
 ## 项目简介
 
-本项目用 Flask、Redis 和 MySQL 实现一个支持昵称登录的聊天室网站。Redis 承担高频读写和易失状态，包括昵称占位、会话、热消息窗口、待归档队列、在线成员和 120 秒去重标记；MySQL 承担权威持久化，包括账号、消息归档和登录/登出审计。消息先原子写入 Redis，再由独立归档程序批量写入 MySQL，读写路径分离。
+本项目用 Flask、Redis 和 MySQL 实现一个支持昵称登录的聊天室网站。Redis 承担高频读写和易失状态，包括昵称占位、会话、热消息窗口、待归档队列、在线成员和 120 秒去重标记；MySQL 承担权威持久化，包括账号、消息归档和登录/登出审计。消息先原子写入 Redis，再由独立归档程序批量写入 MySQL，读写路径分离。V3 起聊天室通过 SSE 实时推送新消息，断线重连后按幂等键补拉漏掉的消息，且不会覆盖正在输入的内容。
 
 ## 系统架构
 
@@ -18,6 +18,8 @@ AuthService / ChatService（src/services.py）
   │    昵称、会话、热消息、待归档、在线、去重
   └─ PersistentService → MySQLStorage → MySQL
        账号、消息归档、审计、历史分页
+
+浏览器 ← SSE /stream ← ChatService.read_since（按幂等键补拉）
 
 后台归档程序（src/archiver.py）
   Redis messages:pending → MySQL messages（同一幂等键）
@@ -150,6 +152,7 @@ D:\python\python.exe -m venv .venv
 .\.venv\Scripts\python.exe -m tests.acceptance_login
 .\.venv\Scripts\python.exe -m tests.acceptance_messages
 .\.venv\Scripts\python.exe -m tests.acceptance_history
+.\.venv\Scripts\python.exe -m tests.acceptance_realtime
 .\.venv\Scripts\python.exe -m tests.acceptance_recovery
 .\.venv\Scripts\python.exe -m tests.acceptance_archive_crash --require-stats
 .\.venv\Scripts\python.exe -m tests.acceptance_performance
@@ -157,11 +160,12 @@ D:\python\python.exe -m venv .venv
 
 - `acceptance_messages` 覆盖 F3/F4/F5 与异步归档，并重跑第一阶段 3 项。
 - `acceptance_history` 覆盖 F6/F7：300 条消息、热窗口上限、连续翻页、游标稳定性和最早页提示。
+- `acceptance_realtime` 需要 Web 服务已在 5000 端口运行，覆盖真实 HTTP 的 SSE 补拉和 200 次发送 P95。
 - `acceptance_recovery` 覆盖 Redis 重建对账、MySQL 故障降级、发送进程强杀和归档重启顺序。
 - `acceptance_archive_crash` 使用隔离库和隔离 Redis 前缀，覆盖“在途未提交”和“已提交未确认”两个归档中断点，并校验 `archive:stats`。
 - `acceptance_performance` 使用独立数据库和 Redis 前缀，覆盖 10 线程 × 10 轮昵称唯一与重复限流、发送 P95、发送到 MySQL 时延；结束后自动清理隔离数据。
 
-V2 修改前后对照见 [docs/iterations.md](docs/iterations.md)。
+V1/V2/V3 差异和验收证据见 [docs/iterations.md](docs/iterations.md)。
 
 测试使用真实 Redis 和 MySQL，昵称以 `test_` 开头，每次运行生成独立测试数据。测试期间脚本会自行启停 `src.archiver` 子进程。
 

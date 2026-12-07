@@ -482,6 +482,22 @@ class ChatService:
             "next_before": next_before,
         }
 
+    def read_recent_desc(self, limit):
+        return list(reversed(self.read_recent(limit)))
+
+    def read_since(self, after_key, limit=200, fallback=50):
+        messages = self.read_recent_desc(limit)
+        if not messages:
+            return []
+        if not after_key:
+            return list(reversed(messages[:20]))
+        keys = [message["idempotency_key"] for message in messages]
+        if after_key in keys:
+            newer = messages[: keys.index(after_key)]
+        else:
+            newer = messages[:fallback]
+        return list(reversed(newer))
+
     def _backfill_hot_window(self):
         if not self.realtime.acquire_backfill_lock():
             return
