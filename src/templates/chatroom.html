@@ -39,6 +39,7 @@
         <section class="online">
             在线人数：<strong id="online-count">{{ online_count }}</strong>
             <span id="stream-status" class="stream-status">实时连接中…</span>
+            <span id="relogin-hint" class="stream-status offline" hidden>会话已过期，已停止推送，请<a href="{{ url_for('login') }}">重新登录</a></span>
             <div>在线昵称：<span id="online-names">{{ online_nicknames | join('、') }}</span></div>
         </section>
 
@@ -80,6 +81,7 @@
 
         const messageList = document.getElementById("message-list");
         const streamStatus = document.getElementById("stream-status");
+        const reloginHint = document.getElementById("relogin-hint");
         const seenKeys = new Set(
             Array.from(document.querySelectorAll(".message[data-key]")).map(
                 (element) => element.dataset.key
@@ -130,6 +132,7 @@
         let stream = null;
         function connectStream() {
             setStreamStatus("实时连接中…", false);
+            reloginHint.hidden = true;
             const streamUrl =
                 "{{ url_for('stream') }}?last_event_id=" +
                 encodeURIComponent(lastKey);
@@ -143,6 +146,12 @@
                 }
             };
             stream.onerror = () => setStreamStatus("连接中断，正在重连…", true);
+            stream.addEventListener("session_expired", () => {
+                // 服务端发现会话已失效会主动结束推送，这里关闭连接避免无意义重连
+                if (stream) stream.close();
+                setStreamStatus("会话已过期，已停止推送", true);
+                reloginHint.hidden = false;
+            });
             stream.addEventListener("error", (event) => {
                 if (event.data === "storage_unavailable") {
                     setStreamStatus("实时服务暂时不可用，正在重试…", true);

@@ -25,6 +25,10 @@ from .services import (
     build_chat_service,
 )
 
+# SSE 推送循环每 0.5 秒轮询一次，每 10 次（约 5 秒）复核一次会话是否仍然有效，
+# 既能把"已登出/已过期仍收到消息"的窗口压到 5 秒内，也不会给 Redis 增加明显压力。
+SESSION_CHECK_EVERY_TICKS = 10
+
 
 def create_app(app_config=Config):
     app = Flask(__name__)
@@ -121,8 +125,9 @@ def create_app(app_config=Config):
 
     @app.get("/stream")
     def stream():
+        token = session_token()
         try:
-            nickname = current_nickname()
+            nickname = auth_service.current_nickname(token)
         except StorageUnavailable:
             return Response("storage_unavailable", status=503)
         if not nickname:
@@ -135,7 +140,20 @@ def create_app(app_config=Config):
         def generate():
             current_key = after_key
             yield "retry: 1000\n: connected\n\n"
+            ticks = 0
             while True:
+                # 长连接建立后再复核会话：登出或会话过期后立即结束推送，
+                # 否则已失效的会话仍能持续收到新消息，前端也会一直重连。
+                ticks += 1
+                if ticks % SESSION_CHECK_EVERY_TICKS == 1:
+                    try:
+                        alive = auth_service.current_nickname(token)
+                    except StorageUnavailable:
+                        yield "event: error\ndata: storage_unavailable\n\n"
+                        alive = True
+                    if not alive:
+                        yield "event: session_expired\ndata: session_expired\n\n"
+                        return
                 try:
                     messages = chat_service.read_since(current_key)
                     for message in messages:
