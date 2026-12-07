@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 import tempfile
@@ -69,12 +70,14 @@ def login(client, nickname):
     return response
 
 
-def start_archiver(log_handle=None):
+def start_archiver(log_handle=None, env=None):
+    process_env = {**os.environ, **(env or {})}
     process = subprocess.Popen(
         [sys.executable, "-m", "src.archiver"],
         cwd=str(ROOT_DIR),
         stdout=log_handle if log_handle is not None else subprocess.DEVNULL,
         stderr=subprocess.STDOUT if log_handle is not None else subprocess.DEVNULL,
+        env=process_env,
     )
     time.sleep(0.4)
     return process
