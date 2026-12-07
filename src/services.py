@@ -42,10 +42,15 @@ class DuplicateMessage(MessageRejected):
 
 
 def _message_from_row(row):
-    idempotency_key, nickname, content, sent_at = row
+    if len(row) == 5:
+        message_id, idempotency_key, nickname, content, sent_at = row
+    else:
+        message_id = None
+        idempotency_key, nickname, content, sent_at = row
     if isinstance(sent_at, datetime):
         sent_at = sent_at.isoformat(sep=" ", timespec="microseconds")
     return {
+        "id": message_id,
         "idempotency_key": idempotency_key,
         "nickname": nickname,
         "content": content,
@@ -366,7 +371,7 @@ class PersistentService:
             connection = self.storage.connect()
             with connection.cursor() as cursor:
                 cursor.execute(
-                    "SELECT idempotency_key, nickname, content, sent_at "
+                    "SELECT id, idempotency_key, nickname, content, sent_at "
                     "FROM messages ORDER BY id DESC LIMIT %s",
                     (limit,),
                 )
@@ -374,6 +379,33 @@ class PersistentService:
             return [_message_from_row(row) for row in rows]
         except (pymysql.MySQLError, RuntimeError) as exc:
             raise StorageUnavailable("MySQL 历史消息读取失败") from exc
+        finally:
+            if connection is not None and connection.open:
+                connection.close()
+
+    def history_messages(self, before_id, limit):
+        connection = None
+        try:
+            connection = self.storage.connect()
+            with connection.cursor() as cursor:
+                if before_id is None:
+                    cursor.execute(
+                        "SELECT id, idempotency_key, nickname, content, sent_at "
+                        "FROM messages ORDER BY id DESC LIMIT %s",
+                        (limit + 1,),
+                    )
+                else:
+                    cursor.execute(
+                        "SELECT id, idempotency_key, nickname, content, sent_at "
+                        "FROM messages WHERE id < %s ORDER BY id DESC LIMIT %s",
+                        (before_id, limit + 1),
+                    )
+                rows = cursor.fetchall()
+            has_more = len(rows) > limit
+            rows = rows[:limit]
+            return [_message_from_row(row) for row in rows], has_more
+        except (pymysql.MySQLError, RuntimeError) as exc:
+            raise StorageUnavailable("MySQL 历史分页读取失败") from exc
         finally:
             if connection is not None and connection.open:
                 connection.close()
@@ -440,6 +472,15 @@ class ChatService:
             self._backfill_hot_window()
             messages = self.realtime.hot_messages(limit)
         return self._decorate(list(reversed(messages)))
+
+    def read_history(self, before_id, limit):
+        rows, has_more = self.persistent.history_messages(before_id, limit)
+        next_before = rows[-1]["id"] if rows else None
+        return {
+            "messages": self._decorate(rows),
+            "has_more": has_more,
+            "next_before": next_before,
+        }
 
     def _backfill_hot_window(self):
         if not self.realtime.acquire_backfill_lock():

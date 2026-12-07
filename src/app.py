@@ -1,3 +1,5 @@
+import os
+
 from flask import Flask, jsonify, redirect, render_template, request, url_for
 
 from .config import Config
@@ -13,22 +15,23 @@ from .services import (
 )
 
 
-def create_app():
+def create_app(app_config=Config):
     app = Flask(__name__)
-    auth_service = build_auth_service(Config)
-    chat_service = build_chat_service(Config)
+    auth_service = build_auth_service(app_config)
+    chat_service = build_chat_service(app_config)
+    app.extensions["app_config"] = app_config
     app.extensions["auth_service"] = auth_service
     app.extensions["chat_service"] = chat_service
 
     def session_token():
-        return request.cookies.get(Config.SESSION_COOKIE_NAME)
+        return request.cookies.get(app_config.SESSION_COOKIE_NAME)
 
     def current_nickname():
         return auth_service.current_nickname(session_token())
 
     def chatroom_context(nickname, error=None):
         chat_service.touch_online(nickname)
-        messages = chat_service.read_recent(Config.MESSAGE_PAGE_SIZE)
+        messages = chat_service.read_recent(app_config.MESSAGE_PAGE_SIZE)
         online = chat_service.online_snapshot()
         return {
             "nickname": nickname,
@@ -36,7 +39,7 @@ def create_app():
             "error": error,
             "online_count": online["count"],
             "online_nicknames": online["nicknames"],
-            "max_length": Config.MESSAGE_MAX_LENGTH,
+            "max_length": app_config.MESSAGE_MAX_LENGTH,
         }
 
     def render_chatroom(nickname, error=None, status=200):
@@ -84,11 +87,11 @@ def create_app():
 
         response = redirect(url_for("chatroom"), code=303)
         response.set_cookie(
-            Config.SESSION_COOKIE_NAME,
+            app_config.SESSION_COOKIE_NAME,
             token,
             httponly=True,
             samesite="Lax",
-            secure=Config.SESSION_COOKIE_SECURE,
+            secure=app_config.SESSION_COOKIE_SECURE,
         )
         return response
 
@@ -104,6 +107,41 @@ def create_app():
             return render_chatroom(nickname)
         except StorageUnavailable:
             return unavailable_login()
+
+    @app.get("/history")
+    def history():
+        try:
+            nickname = current_nickname()
+        except StorageUnavailable:
+            return unavailable_login()
+        if not nickname:
+            return redirect(url_for("login"))
+
+        before_id = request.args.get("before", type=int)
+        try:
+            page = chat_service.read_history(
+                before_id, app_config.MESSAGE_PAGE_SIZE
+            )
+        except StorageUnavailable:
+            return render_template(
+                "history.html",
+                nickname=nickname,
+                messages=[],
+                has_more=False,
+                next_before=None,
+                error="历史消息暂时不可用：MySQL 连接失败，最近消息、发送和在线状态仍可使用。",
+                page_size=app_config.MESSAGE_PAGE_SIZE,
+            ), 503
+
+        return render_template(
+            "history.html",
+            nickname=nickname,
+            messages=page["messages"],
+            has_more=page["has_more"],
+            next_before=page["next_before"],
+            error=None,
+            page_size=app_config.MESSAGE_PAGE_SIZE,
+        )
 
     @app.post("/messages")
     def send_message():
@@ -126,7 +164,7 @@ def create_app():
             try:
                 return render_chatroom(
                     nickname,
-                    f"单条消息不能超过 {Config.MESSAGE_MAX_LENGTH} 字。",
+                    f"单条消息不能超过 {app_config.MESSAGE_MAX_LENGTH} 字。",
                     400,
                 )
             except StorageUnavailable:
@@ -186,7 +224,7 @@ def create_app():
         auth_service.revoke_session(session_token())
 
         response = redirect(url_for("login"), code=303)
-        response.delete_cookie(Config.SESSION_COOKIE_NAME)
+        response.delete_cookie(app_config.SESSION_COOKIE_NAME)
         if audit_failed:
             return response, 503
         return response
@@ -195,4 +233,4 @@ def create_app():
 
 
 if __name__ == "__main__":
-    create_app().run(host="127.0.0.1", port=5000)
+    create_app().run(host="127.0.0.1", port=int(os.getenv("PORT", "5000")))

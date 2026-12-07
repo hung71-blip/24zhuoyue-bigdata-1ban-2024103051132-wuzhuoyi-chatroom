@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>历史消息 - Redis 聊天室</title>
+    <style>
+        body { font-family: "Microsoft YaHei", Arial, sans-serif; margin: 0; background: #f5f6f8; color: #222; }
+        main { max-width: 860px; margin: 24px auto; background: #fff; padding: 24px 28px; border-radius: 8px; }
+        header { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
+        .messages { list-style: none; margin: 16px 0 0; padding: 0; border-top: 1px solid #e5e7eb; }
+        .message { border-bottom: 1px solid #e5e7eb; padding: 10px 0; }
+        .meta { color: #666; font-size: 13px; }
+        .content { margin: 6px 0 0; white-space: pre-wrap; word-break: break-word; }
+        .error { color: #b00020; background: #fdecee; border: 1px solid #f5c2c7; padding: 10px 14px; border-radius: 6px; }
+        .pager { margin-top: 18px; display: flex; align-items: center; gap: 14px; }
+        .oldest { color: #777; }
+        a { color: #0b5cad; }
+    </style>
+</head>
+<body>
+    <main>
+        <header>
+            <div>
+                <h1>历史消息</h1>
+                <p>当前昵称：<strong>{{ nickname }}</strong></p>
+            </div>
+            <a href="{{ url_for('chatroom') }}">返回聊天室</a>
+        </header>
+
+        {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+
+        {% if messages %}
+        <ul class="messages">
+            {% for message in messages %}
+            <li class="message" data-message-id="{{ message.id }}">
+                <div class="meta">{{ message.nickname }} · {{ message.display_time }} · #{{ message.id }}</div>
+                <p class="content">{{ message.content }}</p>
+            </li>
+            {% endfor %}
+        </ul>
+        {% else %}
+        <p>暂无历史消息。</p>
+        {% endif %}
+
+        <div class="pager">
+            {% if has_more %}
+            <a href="{{ url_for('history', before=next_before) }}">下一页（更早）</a>
+            {% else %}
+            <span class="oldest">已到最早一页</span>
+            {% endif %}
+            <span>每页 {{ page_size }} 条</span>
+        </div>
+    </main>
+</body>
+</html>
